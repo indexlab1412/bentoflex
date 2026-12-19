@@ -1,0 +1,47 @@
+name: Supabase Free-Tier Keep-Alive
+
+on:
+  schedule:
+    # Off-peak minute :23 every 2 days (04:23 UTC) to stay well inside Supabase's 7-day pause window.
+    - cron: '23 4 */2 * *'
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write keep-alive heartbeat to Supabase Postgres
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://ilvfxxfuxglsjzzogbwm.supabase.co' }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || 'sb_publishable_PvK_bZ99sK9bh7CzswsGSw_LM4KdpcF' }}
+        run: |
+          BASE_URL="${SUPABASE_URL%/}"
+          HEADERS=(-H "apikey: $SUPABASE_ANON_KEY" -H "Content-Type: application/json" -H "Accept: application/json")
+          # Only send Authorization: Bearer for legacy JWT (eyJ...) keys; opaque sb_publishable_* keys use apikey only.
+          if [[ "$SUPABASE_ANON_KEY" == eyJ* ]]; then
+            HEADERS+=(-H "Authorization: Bearer $SUPABASE_ANON_KEY")
+          fi
+
+          # Primary write RPC (guarantees real Postgres WAL activity)
+          response=$(curl -sS -w "\n%{http_code}" -X POST \
+            "${HEADERS[@]}" \
+            -d '{"p_source":"github_actions"}' \
+            "$BASE_URL/rest/v1/rpc/bento_keepalive_ping")
+          body=$(echo "$response" | sed '$d')
+          status=$(echo "$response" | tail -n1)
+          echo "Keep-alive RPC status: $status"
+          echo "Keep-alive RPC body: $body"
+
+          if [ "$status" -ge 200 ] && [ "$status" -lt 300 ] && echo "$body" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+            echo "Postgres write heartbeat succeeded."
+            exit 0
+          fi
+
+          # Graceful fallback read if supabase_keepalive_rpc.sql has not been run yet
+          echo "RPC unavailable (status $status); falling back to read heartbeat."
+          fallback_status=$(curl -sS -o /dev/null -w "%{http_code}" \
+            "${HEADERS[@]}" \
+            "$BASE_URL/rest/v1/bento_leaderboard?select=id&limit=1")
+          echo "Fallback GET status: $fallback_status"
+          test "$fallback_status" -ge 200 -a "$fallback_status" -lt 300
